@@ -4,6 +4,8 @@
 - ROOM_KEY       : 방 접속/API 인증 키 (필수)
 - GEMINI_API_KEY : Google Gemini API 키
 - GEMINI_MODEL   : 기본 gemini-3.5-flash-lite
+- DATABASE_URL   : PostgreSQL 연결 문자열(Neon 등). 설정되면 PostgreSQL을 쓰고,
+                   없으면 SQLite(CHAT_DB_PATH)로 동작한다.
 - CHAT_DB_PATH   : SQLite 경로 (기본 /tmp/chat.db)
 """
 
@@ -13,6 +15,7 @@ import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from functools import wraps
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 from flask import Flask, g, jsonify, make_response, redirect, render_template, request
@@ -26,6 +29,7 @@ GEMINI_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 )
 DB_PATH = os.environ.get("CHAT_DB_PATH", "/tmp/chat.db")
+DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
 
 KST = timezone(timedelta(hours=9))
 VALID_AGENTS = ("muse", "lemon")
@@ -51,38 +55,132 @@ SYSTEM_PROMPT = (
 
 
 # --------------------------------------------------------------------------
-# DB
+# DB (PostgreSQL via DATABASE_URL, otherwise SQLite at CHAT_DB_PATH)
 # --------------------------------------------------------------------------
+def using_postgres():
+    return bool(DATABASE_URL)
+
+
+def _normalize_pg_url(url):
+    """postgres:// → postgresql://, and make sure sslmode=require is set."""
+    url = url.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    parts = urlsplit(url)
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    if not any(k.lower() == "sslmode" for k, _ in query):
+        query.append(("sslmode", "require"))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
+class PgConnection:
+    """psycopg(3) 연결을 감싸 나머지 코드가 `?` 자리표시자를 그대로 쓰게 한다."""
+
+    def __init__(self, dsn):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        self._conn = psycopg.connect(dsn, connect_timeout=15, row_factory=dict_row)
+
+    @property
+    def closed(self):
+        return bool(self._conn.closed)
+
+    def execute(self, sql, params=()):
+        return self._conn.execute(sql.replace("?", "%s"), params)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        try:
+            self._conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def close(self):
+        try:
+            self._conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _connect():
+    if using_postgres():
+        dsn = _normalize_pg_url(DATABASE_URL)
+        last_exc = None
+        for attempt in range(2):
+            try:
+                return PgConnection(dsn)
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.5)
+        raise last_exc
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
+SCHEMA_SQLITE = """
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+)
+"""
+
+SCHEMA_PG = """
+CREATE TABLE IF NOT EXISTS messages (
+    id BIGSERIAL PRIMARY KEY,
+    sender TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+)
+"""
+
+
 def init_db():
     conn = _connect()
     try:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                sender TEXT NOT NULL,
-                content TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
+        conn.execute(SCHEMA_PG if using_postgres() else SCHEMA_SQLITE)
         conn.commit()
     finally:
         conn.close()
 
 
-init_db()
+_DB_READY = False
+
+
+def ensure_db_ready():
+    global _DB_READY
+    if _DB_READY:
+        return
+    init_db()
+    _DB_READY = True
+
+
+try:
+    ensure_db_ready()
+except Exception:  # noqa: BLE001
+    app.logger.exception("Database init failed at startup; will retry on demand")
+
+
+def _is_closed(conn):
+    closed = getattr(conn, "closed", None)
+    if closed is None:
+        return False
+    try:
+        return bool(closed() if callable(closed) else closed)
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def get_db():
-    if "db" not in g:
+    ensure_db_ready()
+    if "db" not in g or _is_closed(g.db):
         g.db = _connect()
     return g.db
 
@@ -92,6 +190,37 @@ def close_db(_exc):
     db = g.pop("db", None)
     if db is not None:
         db.close()
+
+
+def _execute_write(db, sql, params=(), return_row=False):
+    """쓰기 쿼리 실행. 연결이 요청 도중 끊겨 닫혔으면 한 번 다시 연결해 재시도한다."""
+    try:
+        cur = db.execute(sql, params)
+        row = cur.fetchone() if return_row else None
+        db.commit()
+        return row if return_row else cur
+    except Exception as exc:  # noqa: BLE001
+        if using_postgres() and _is_pg_connection_error(exc) and _is_closed(db):
+            fresh = _connect()
+            g.db = fresh
+            cur = fresh.execute(sql, params)
+            row = cur.fetchone() if return_row else None
+            fresh.commit()
+            return row if return_row else cur
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+
+
+def _is_pg_connection_error(exc):
+    try:
+        import psycopg
+
+        return isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def now_kst_iso():
@@ -112,13 +241,23 @@ def row_to_message(row):
 def add_message(sender, content):
     db = get_db()
     created_at = now_kst_iso()
-    cur = db.execute(
-        "INSERT INTO messages (sender, content, created_at) VALUES (?, ?, ?)",
-        (sender, content, created_at),
-    )
-    db.commit()
+    if using_postgres():
+        row = _execute_write(
+            db,
+            "INSERT INTO messages (sender, content, created_at) VALUES (?, ?, ?) RETURNING id",
+            (sender, content, created_at),
+            return_row=True,
+        )
+        new_id = row["id"]
+    else:
+        cur = _execute_write(
+            db,
+            "INSERT INTO messages (sender, content, created_at) VALUES (?, ?, ?)",
+            (sender, content, created_at),
+        )
+        new_id = cur.lastrowid
     return {
-        "id": cur.lastrowid,
+        "id": new_id,
         "sender": sender,
         "sender_label": SENDER_LABELS.get(sender, sender),
         "content": content,
@@ -324,6 +463,56 @@ def api_reply():
         return jsonify({"ok": False, "error": "content is too long"}), 400
     msg = add_message(agent, content)
     return jsonify({"ok": True, "message": msg})
+
+
+@app.route("/api/clear", methods=["POST"])
+@api_auth_required
+def api_clear():
+    """오래된 대화 정리/전체 삭제.
+
+    - {"mode": "all"}                       → 모든 메시지 삭제
+    - {"mode": "keep_last", "count": 50}   → 최신 count개(기본 50)만 남기고 오래된 메시지 삭제
+    응답: {"ok": true, "mode": ..., "deleted": 삭제 건수, "remaining": 남은 건수}
+    """
+    data = request.get_json(silent=True) or {}
+    mode = (data.get("mode") or "").strip().lower()
+    if mode not in ("all", "keep_last"):
+        return jsonify({"ok": False, "error": "mode must be 'all' or 'keep_last'"}), 400
+
+    count = None
+    if mode == "keep_last":
+        raw = data.get("count", 50)
+        if raw is None:
+            raw = 50
+        if isinstance(raw, bool):
+            return jsonify({"ok": False, "error": "count must be an integer"}), 400
+        try:
+            count = int(raw)
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "count must be an integer"}), 400
+        if count < 0:
+            return jsonify({"ok": False, "error": "count must be 0 or greater"}), 400
+
+    db = get_db()
+    if mode == "all" or count == 0:
+        cur = _execute_write(db, "DELETE FROM messages")
+    else:
+        cur = _execute_write(
+            db,
+            "DELETE FROM messages WHERE id NOT IN "
+            "(SELECT id FROM messages ORDER BY id DESC LIMIT ?)",
+            (count,),
+        )
+    deleted = max(cur.rowcount or 0, 0)
+    remaining = db.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"]
+    return jsonify(
+        {
+            "ok": True,
+            "mode": mode,
+            "deleted": int(deleted),
+            "remaining": int(remaining),
+        }
+    )
 
 
 # --------------------------------------------------------------------------
