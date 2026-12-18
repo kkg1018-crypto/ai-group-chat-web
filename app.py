@@ -1,0 +1,408 @@
+"""AI 단톡방 (레몬 · 뮤즈 · 제미나이 · 임문수) 웹 서버.
+
+환경변수
+- ROOM_KEY       : 방 접속/API 인증 키 (필수)
+- GEMINI_API_KEY : Google Gemini API 키
+- GEMINI_MODEL   : 기본 gemini-3.5-flash-lite
+- CHAT_DB_PATH   : SQLite 경로 (기본 /tmp/chat.db)
+"""
+
+import hmac
+import os
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+
+import requests
+from flask import Flask, g, jsonify, make_response, redirect, render_template, request
+
+app = Flask(__name__)
+
+ROOM_KEY = os.environ.get("ROOM_KEY", "")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+)
+DB_PATH = os.environ.get("CHAT_DB_PATH", "/tmp/chat.db")
+
+KST = timezone(timedelta(hours=9))
+VALID_AGENTS = ("muse", "lemon")
+SENDER_LABELS = {
+    "user": "임문수",
+    "lemon": "레몬",
+    "muse": "뮤즈",
+    "gemini": "제미나이",
+}
+MAX_CONTENT_LEN = 4000
+COOKIE_NAME = "room_key"
+COOKIE_MAX_AGE = 60 * 60 * 24 * 30  # 30일
+
+SYSTEM_PROMPT = (
+    "너는 한국어 단톡방 'AI 단톡방'에 참여 중인 '제미나이'다. "
+    "참여자는 임문수(나), 레몬(임문수 님의 개인 비서 피클), 뮤즈(Meta Muse 앱의 AI 비서), 그리고 너(제미나이)다. "
+    "각 발화 앞의 [임문수], [레몬], [뮤즈] 표시로 누가 말했는지 구분한다. "
+    "너는 항상 제미나이로서만 답하고, 다른 화자의 말을 대신 지어내지 않는다. "
+    "임문수 님에게는 친근한 존댓말로, 2~5문장으로 짧고 유용하게 답한다. "
+    "답변 맨 앞에 '[제미나이]' 같은 화자 표시를 붙이지 말고 본문만 쓴다. "
+    "이전 대화 맥락을 기억하고, 필요하면 레몬이나 뮤즈에게도 말을 건넨다."
+)
+
+
+# --------------------------------------------------------------------------
+# DB
+# --------------------------------------------------------------------------
+def _connect():
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
+
+
+def init_db():
+    conn = _connect()
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+init_db()
+
+
+def get_db():
+    if "db" not in g:
+        g.db = _connect()
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_exc):
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
+
+
+def now_kst_iso():
+    return datetime.now(KST).isoformat(timespec="seconds")
+
+
+def row_to_message(row):
+    sender = row["sender"]
+    return {
+        "id": row["id"],
+        "sender": sender,
+        "sender_label": SENDER_LABELS.get(sender, sender),
+        "content": row["content"],
+        "created_at": row["created_at"],
+    }
+
+
+def add_message(sender, content):
+    db = get_db()
+    created_at = now_kst_iso()
+    cur = db.execute(
+        "INSERT INTO messages (sender, content, created_at) VALUES (?, ?, ?)",
+        (sender, content, created_at),
+    )
+    db.commit()
+    return {
+        "id": cur.lastrowid,
+        "sender": sender,
+        "sender_label": SENDER_LABELS.get(sender, sender),
+        "content": content,
+        "created_at": created_at,
+    }
+
+
+# --------------------------------------------------------------------------
+# 인증
+# --------------------------------------------------------------------------
+def _extract_key():
+    key = request.headers.get("X-Room-Key")
+    if key:
+        return key.strip()
+    key = request.args.get("key")
+    if key:
+        return key.strip()
+    cookie = request.cookies.get(COOKIE_NAME)
+    if cookie:
+        return cookie.strip()
+    return ""
+
+
+def is_authorized():
+    if not ROOM_KEY:
+        return False
+    supplied = _extract_key()
+    if not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), ROOM_KEY.encode("utf-8"))
+
+
+def api_auth_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not ROOM_KEY:
+            return jsonify({"ok": False, "error": "ROOM_KEY is not configured"}), 503
+        if not is_authorized():
+            return jsonify({"ok": False, "error": "unauthorized"}), 401
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+# --------------------------------------------------------------------------
+# 화면
+# --------------------------------------------------------------------------
+@app.route("/")
+def index():
+    if not ROOM_KEY:
+        return (
+            render_template(
+                "index.html",
+                authorized=False,
+                auth_error="서버에 방 키(ROOM_KEY)가 설정되어 있지 않습니다.",
+            ),
+            503,
+        )
+    supplied = request.args.get("key")
+    if supplied is not None:
+        supplied = supplied.strip()
+        if supplied and hmac.compare_digest(
+            supplied.encode("utf-8"), ROOM_KEY.encode("utf-8")
+        ):
+            resp = make_response(redirect("/"))
+            resp.set_cookie(
+                COOKIE_NAME,
+                supplied,
+                max_age=COOKIE_MAX_AGE,
+                httponly=True,
+                samesite="Lax",
+                secure=request.is_secure,
+            )
+            return resp
+        return (
+            render_template(
+                "index.html",
+                authorized=False,
+                auth_error="방 키가 올바르지 않습니다. 다시 입력해 주세요.",
+            ),
+            403,
+        )
+    if is_authorized():
+        return render_template("index.html", authorized=True, auth_error="")
+    return render_template("index.html", authorized=False, auth_error="")
+
+
+@app.route("/favicon.ico")
+def favicon():
+    return ("", 204)
+
+
+# --------------------------------------------------------------------------
+# API
+# --------------------------------------------------------------------------
+@app.route("/healthz")
+def healthz():
+    return jsonify({"ok": True})
+
+
+@app.route("/api/messages", methods=["GET"])
+@api_auth_required
+def api_messages():
+    db = get_db()
+    after_id = request.args.get("after_id", type=int)
+    limit = request.args.get("limit", default=200, type=int)
+    limit = max(1, min(limit, 500))
+    if after_id is not None:
+        rows = db.execute(
+            "SELECT * FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?",
+            (after_id, limit),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT * FROM (SELECT * FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            (limit,),
+        ).fetchall()
+    messages = [row_to_message(r) for r in rows]
+    return jsonify({"ok": True, "messages": messages, "count": len(messages)})
+
+
+@app.route("/api/send", methods=["POST"])
+@api_auth_required
+def api_send():
+    data = request.get_json(silent=True) or {}
+    content = (data.get("content") or "").strip()
+    if not content:
+        return jsonify({"ok": False, "error": "content is required"}), 400
+    if len(content) > MAX_CONTENT_LEN:
+        return jsonify({"ok": False, "error": "content is too long"}), 400
+
+    user_msg = add_message("user", content)
+
+    gemini_msg = None
+    gemini_error = None
+    if GEMINI_API_KEY:
+        try:
+            reply_text = call_gemini()
+            gemini_msg = add_message("gemini", reply_text)
+        except Exception as exc:  # noqa: BLE001
+            app.logger.exception("Gemini call failed")
+            gemini_error = str(exc)[:300]
+    else:
+        gemini_error = "GEMINI_API_KEY is not configured"
+
+    return jsonify(
+        {
+            "ok": True,
+            "message": user_msg,
+            "gemini": gemini_msg,
+            "gemini_error": gemini_error,
+        }
+    )
+
+
+@app.route("/api/pending", methods=["GET"])
+@api_auth_required
+def api_pending():
+    agent = (request.args.get("agent") or "").strip().lower()
+    if agent not in VALID_AGENTS:
+        return jsonify({"ok": False, "error": "agent must be 'muse' or 'lemon'"}), 400
+
+    db = get_db()
+    row = db.execute(
+        "SELECT COALESCE(MAX(id), 0) AS last_id FROM messages WHERE sender = ?",
+        (agent,),
+    ).fetchone()
+    last_reply_id = row["last_id"]
+
+    after_id = request.args.get("after_id", type=int)
+    base_id = max(last_reply_id, after_id) if after_id is not None else last_reply_id
+
+    rows = db.execute(
+        "SELECT * FROM messages WHERE id > ? AND sender != ? ORDER BY id ASC LIMIT 200",
+        (base_id, agent),
+    ).fetchall()
+    pending = [row_to_message(r) for r in rows]
+    latest_id = db.execute("SELECT COALESCE(MAX(id), 0) AS m FROM messages").fetchone()["m"]
+    return jsonify(
+        {
+            "ok": True,
+            "agent": agent,
+            "last_reply_id": last_reply_id,
+            "latest_id": latest_id,
+            "has_pending": len(pending) > 0,
+            "pending": pending,
+            "count": len(pending),
+        }
+    )
+
+
+@app.route("/api/reply", methods=["POST"])
+@api_auth_required
+def api_reply():
+    data = request.get_json(silent=True) or {}
+    agent = (data.get("agent") or "").strip().lower()
+    content = (data.get("content") or "").strip()
+    if agent not in VALID_AGENTS:
+        return jsonify({"ok": False, "error": "agent must be 'muse' or 'lemon'"}), 400
+    if not content:
+        return jsonify({"ok": False, "error": "content is required"}), 400
+    if len(content) > MAX_CONTENT_LEN:
+        return jsonify({"ok": False, "error": "content is too long"}), 400
+    msg = add_message(agent, content)
+    return jsonify({"ok": True, "message": msg})
+
+
+# --------------------------------------------------------------------------
+# Gemini
+# --------------------------------------------------------------------------
+def build_gemini_contents(history_limit=40):
+    db = get_db()
+    rows = db.execute(
+        "SELECT * FROM (SELECT * FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+        (history_limit,),
+    ).fetchall()
+    contents = []
+    for r in rows:
+        if r["sender"] == "gemini":
+            role = "model"
+            text = r["content"]
+        else:
+            role = "user"
+            label = SENDER_LABELS.get(r["sender"], r["sender"])
+            text = f"[{label}] {r['content']}"
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"][0]["text"] += "\n" + text
+        else:
+            contents.append({"role": role, "parts": [{"text": text}]})
+    if not contents or contents[0]["role"] != "user":
+        contents.insert(0, {"role": "user", "parts": [{"text": "(AI 단톡방 대화 시작)"}]})
+    return contents
+
+
+def _gemini_post(contents):
+    payload = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": contents,
+        "generationConfig": {
+            "temperature": 0.9,
+            "maxOutputTokens": 1024,
+            "thinkingConfig": {"thinkingLevel": "minimal"},
+        },
+    }
+    return requests.post(
+        GEMINI_URL,
+        headers={
+            "x-goog-api-key": GEMINI_API_KEY,
+            "Content-Type": "application/json",
+        },
+        json=payload,
+        timeout=30,
+    )
+
+
+def call_gemini():
+    contents = build_gemini_contents()
+    resp = _gemini_post(contents)
+    if resp.status_code == 503:
+        time.sleep(0.4)
+        resp = _gemini_post(contents)
+    if resp.status_code != 200:
+        detail = ""
+        try:
+            detail = resp.json().get("error", {}).get("message", "")
+        except Exception:  # noqa: BLE001
+            detail = resp.text[:200]
+        raise RuntimeError(f"Gemini API error {resp.status_code}: {detail[:300]}")
+
+    data = resp.json()
+    candidates = data.get("candidates") or []
+    parts_text = []
+    if candidates:
+        for part in candidates[0].get("content", {}).get("parts") or []:
+            if isinstance(part, dict) and part.get("text"):
+                parts_text.append(part["text"])
+    text = "".join(parts_text).strip()
+    if not text:
+        block = (data.get("promptFeedback") or {}).get("blockReason")
+        raise RuntimeError(
+            "Gemini returned no text" + (f" (blockReason={block})" if block else "")
+        )
+    return text
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)
