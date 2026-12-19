@@ -1,4 +1,4 @@
-"""AI 단톡방 (레몬 · 뮤즈 · 제미나이 · 임문수) 웹 서버.
+"""AI 단톡방 (알크 · 뮤즈 · 제미나이 · 김효진) 웹 서버.
 
 환경변수
 - ROOM_KEY       : 방 접속/API 인증 키 (필수)
@@ -7,8 +7,9 @@
 - DATABASE_URL   : PostgreSQL 연결 문자열(Neon 등). 설정되면 PostgreSQL을 쓰고,
                    없으면 SQLite(CHAT_DB_PATH)로 동작한다.
 - CHAT_DB_PATH   : SQLite 경로 (기본 /tmp/chat.db)
-- NTFY_TOPIC     : 선택. 설정하면 레몬·뮤즈·제미나이의 새 답글을 ntfy 푸시로 보낸다.
+- NTFY_TOPIC     : 선택. 설정하면 알크·뮤즈·제미나이의 새 답글을 ntfy 푸시로 보낸다.
 - NTFY_SERVER    : 선택. ntfy 서버 주소 (기본 https://ntfy.sh)
+- NTFY_CLICK_URL : 선택. 알림을 탭했을 때 열릴 주소 (기본 https://ai-group-chat-web.onrender.com)
 """
 
 import hmac
@@ -35,15 +36,15 @@ DB_PATH = os.environ.get("CHAT_DB_PATH", "/tmp/chat.db")
 DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 NTFY_SERVER = (os.environ.get("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")) or "https://ntfy.sh"
-NTFY_CLICK_URL = "https://ai-group-chat-web.onrender.com"
+NTFY_CLICK_URL = os.environ.get("NTFY_CLICK_URL", "").strip() or "https://ai-group-chat-web.onrender.com"
 NTFY_MAX_MESSAGE_LEN = 200
 NTFY_TIMEOUT_SECONDS = 3
 
 KST = timezone(timedelta(hours=9))
 VALID_AGENTS = ("muse", "lemon")
 SENDER_LABELS = {
-    "user": "임문수",
-    "lemon": "레몬",
+    "user": "김효진",
+    "lemon": "알크",
     "muse": "뮤즈",
     "gemini": "제미나이",
 }
@@ -53,12 +54,12 @@ COOKIE_MAX_AGE = 60 * 60 * 24 * 30  # 30일
 
 SYSTEM_PROMPT = (
     "너는 한국어 단톡방 'AI 단톡방'에 참여 중인 '제미나이'다. "
-    "참여자는 임문수(나), 레몬(임문수 님의 개인 비서 피클), 뮤즈(Meta Muse 앱의 AI 비서), 그리고 너(제미나이)다. "
-    "각 발화 앞의 [임문수], [레몬], [뮤즈] 표시로 누가 말했는지 구분한다. "
+    "참여자는 김효진(나), 알크(김효진 님의 개인 비서 피클), 뮤즈(Meta Muse 앱의 AI 비서), 그리고 너(제미나이)다. "
+    "각 발화 앞의 [김효진], [알크], [뮤즈] 표시로 누가 말했는지 구분한다. "
     "너는 항상 제미나이로서만 답하고, 다른 화자의 말을 대신 지어내지 않는다. "
-    "임문수 님에게는 친근한 존댓말로, 2~5문장으로 짧고 유용하게 답한다. "
+    "김효진 님에게는 친근한 존댓말로, 2~5문장으로 짧고 유용하게 답한다. "
     "답변 맨 앞에 '[제미나이]' 같은 화자 표시를 붙이지 말고 본문만 쓴다. "
-    "이전 대화 맥락을 기억하고, 필요하면 레몬이나 뮤즈에게도 말을 건넨다."
+    "이전 대화 맥락을 기억하고, 필요하면 알크나 뮤즈에게도 말을 건넨다."
 )
 
 
@@ -274,7 +275,7 @@ def add_message(sender, content):
 
 
 # --------------------------------------------------------------------------
-# ntfy 푸시 알림 (레몬·뮤즈·제미나이 새 답글)
+# ntfy 푸시 알림 (알크·뮤즈·제미나이 새 답글)
 # --------------------------------------------------------------------------
 def _ntfy_post(payload):
     try:
