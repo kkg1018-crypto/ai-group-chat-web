@@ -491,17 +491,17 @@
     <main class="messages" id="messages" aria-live="polite">
       <div class="empty-state" id="emptyState">
         <b>💬</b>
-        아직 메시지가 없어요.<br>첫 메시지를 보내 보세요!
+        아직 메시지가 없어요.<br>첫 메시지를 보내 보세요!<br>클로드는 @클로드라고 멘션할 때만 답해요.
       </div>
     </main>
 
     <div class="typing hidden" id="typing">
-      <span>제미나이 · 클로드가 답하는 중</span>
+      <span id="typingText">제미나이 · 클로드가 답하는 중</span>
       <span class="dots"><span></span><span></span><span></span></span>
     </div>
 
     <footer class="composer">
-      <textarea id="input" rows="1" maxlength="4000" placeholder="메시지를 입력하세요" autocomplete="off"></textarea>
+      <textarea id="input" rows="1" maxlength="4000" placeholder="메시지를 입력하세요… (@클로드로 클로드 호출)" autocomplete="off"></textarea>
       <button id="sendBtn" type="button">전송</button>
     </footer>
 
@@ -525,6 +525,7 @@
       var inputEl = document.getElementById("input");
       var sendBtn = document.getElementById("sendBtn");
       var typingEl = document.getElementById("typing");
+      var typingTextEl = document.getElementById("typingText");
       var connEl = document.getElementById("connStatus");
       var connText = document.getElementById("connText");
       var toastEl = document.getElementById("toast");
@@ -656,7 +657,12 @@
         if (stick) scrollToBottom();
       }
 
-      function showTyping(on) {
+      function showTyping(on, claudeMentioned) {
+        if (on && typingTextEl) {
+          typingTextEl.textContent = claudeMentioned
+            ? "제미나이 · 클로드가 답하는 중"
+            : "제미나이 · 알크 · 뮤즈가 답하는 중";
+        }
         typingEl.classList.toggle("hidden", !on);
         if (on) scrollToBottom();
       }
@@ -702,7 +708,8 @@
         sendBtn.disabled = true;
         inputEl.value = "";
         autoGrow();
-        showTyping(true);
+        var claudeMentioned = /@클로드|@claude/i.test(text);
+        showTyping(true, claudeMentioned);
 
         var afterSendPoll = setTimeout(pollOnce, 400);
 

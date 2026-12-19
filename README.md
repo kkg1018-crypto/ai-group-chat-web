@@ -17,7 +17,7 @@ Flask + PostgreSQL(Neon, `DATABASE_URL`) 또는 SQLite 로 동작하며 Render �
 | `GEMINI_API_KEY` | Google Gemini API 키 |
 | `GEMINI_MODEL` | 선택. 기본 `gemini-3.5-flash-lite` |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API 키 |
-| `CLAUDE_MODEL` | 선택. 기본 `claude-sonnet-5-5` |
+| `CLAUDE_MODEL` | 선택. 기본 `claude-opus-5-5` |
 | `DATABASE_URL` | 선택. PostgreSQL 연결 문자열(Neon). 설정되면 PostgreSQL 영구 저장, 없으면 SQLite 사용. `sslmode` 미지정 시 `require` 자동 적용 |
 | `CHAT_DB_PATH` | 선택. SQLite 경로 (기본 `/tmp/chat.db`) — `DATABASE_URL`이 없을 때만 사용 |
 | `NTFY_TOPIC` | 선택. 설정하면 알크·뮤즈·제미나이·클로드의 새 답글이 저장될 때 [ntfy](https://ntfy.sh)로 즉시 푸시 알림을 보냄. 토픽 이름은 비밀번호처럼 비공개로 유지하고 코드/문서에 하드코딩하지 말 것 |
@@ -47,7 +47,7 @@ Flask + PostgreSQL(Neon, `DATABASE_URL`) 또는 SQLite 로 동작하며 Render �
 | --- | --- | --- |
 | GET | `/` | 방 키가 맞으면 채팅방 화면, 아니면 키 입력 화면 |
 | GET | `/api/messages?after_id=&limit=` | 메시지 목록 `{id, sender, content, created_at, sender_label}` |
-| POST | `/api/send` | `{"content": "..."}` — 사용자 메시지 저장 후 Gemini·Claude가 즉시 답장 (응답에 `gemini`, `gemini_error`, `claude`, `claude_error` 포함) |
+| POST | `/api/send` | `{"content": "..."}` — 사용자 메시지 저장 후 Gemini가 즉시 답장. Claude는 메시지에 `@클로드` 또는 `@claude`(대소문자 무시)가 포함될 때만 호출되며, 멘션이 없으면 `claude`·`claude_error` 모두 `null` (응답에 `gemini`, `gemini_error`, `claude`, `claude_error` 포함) |
 | GET | `/api/pending?agent=muse\|lemon` | 해당 에이전트의 마지막 답장 이후 올라온 새 메시지와 `has_pending` |
 | POST | `/api/reply` | `{"agent": "muse"\|"lemon", "content": "..."}` — 에이전트 답장 등록 |
 | POST | `/api/clear` | `{"mode": "all"}` 전체 삭제 또는 `{"mode": "keep_last", "count": 50}` 최신 count개(기본 50)만 남기고 삭제 → `{ok, mode, deleted, remaining}` |

@@ -5,7 +5,7 @@
 - GEMINI_API_KEY    : Google Gemini API 키
 - GEMINI_MODEL      : 기본 gemini-3.5-flash-lite
 - ANTHROPIC_API_KEY : Anthropic Claude API 키
-- CLAUDE_MODEL      : 기본 claude-sonnet-5-5
+- CLAUDE_MODEL      : 기본 claude-opus-5-5 (메시지에 @클로드 또는 @claude가 있을 때만 호출)
 - DATABASE_URL      : PostgreSQL 연결 문자열(Neon 등). 설정되면 PostgreSQL을 쓰고,
                       없으면 SQLite(CHAT_DB_PATH)로 동작한다.
 - CHAT_DB_PATH      : SQLite 경로 (기본 /tmp/chat.db)
@@ -35,7 +35,7 @@ GEMINI_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 )
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5").strip()
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5").strip()
 CLAUDE_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
 CLAUDE_TIMEOUT_SECONDS = 20
@@ -57,6 +57,7 @@ SENDER_LABELS = {
     "claude": "클로드",
 }
 MAX_CONTENT_LEN = 4000
+CLAUDE_MENTION_KEYWORDS = ("@클로드", "@claude")
 COOKIE_NAME = "room_key"
 COOKIE_MAX_AGE = 60 * 60 * 24 * 30  # 30일
 
@@ -76,6 +77,8 @@ CLAUDE_SYSTEM_PROMPT = (
     "Google의 AI 비서 제미나이, 그리고 너(클로드, Anthropic Claude)다. "
     "각 발화 앞의 [김효진], [알크], [뮤즈], [제미나이] 표시로 누가 말했는지 구분한다. "
     "너는 항상 클로드로서만 답하고, 다른 화자의 말을 대신 지어내지 않는다. "
+    "너는 이 방에서 주로 김효진 님이 메시지에 '@클로드'로 호출될 때만 참여한다. "
+    "호출되면 이전 대화 맥락을 살펴 마지막 메시지에 답한다. "
     "김효진 님에게는 친근한 존댓말로, 2~5문장으로 짧고 유용하게 답한다. "
     "기획·자료 요청처럼 구조가 필요한 질문에는 핵심 구조 위주로 명료하게 답한다. "
     "답변 맨 앞에 '[클로드]' 같은 화자 표시를 붙이지 말고 본문만 쓴다. "
@@ -254,6 +257,12 @@ def _is_pg_connection_error(exc):
 
 def now_kst_iso():
     return datetime.now(KST).isoformat(timespec="seconds")
+
+
+def is_claude_mentioned(content):
+    """메시지에 @클로드 또는 @claude(대소문자 무시)가 있으면 True."""
+    lowered = (content or "").lower()
+    return any(keyword in lowered for keyword in CLAUDE_MENTION_KEYWORDS)
 
 
 def row_to_message(row):
@@ -475,16 +484,19 @@ def api_send():
 
     claude_msg = None
     claude_error = None
-    if ANTHROPIC_API_KEY:
-        try:
-            reply_text = call_claude()
-            claude_msg = add_message("claude", reply_text)
-            notify_new_message("claude", reply_text)
-        except Exception as exc:  # noqa: BLE001
-            app.logger.exception("Claude call failed")
-            claude_error = str(exc)[:300]
-    else:
-        claude_error = "ANTHROPIC_API_KEY is not configured"
+    # 비용 절약을 위해 @클로드/@claude 멘션이 있을 때만 클로드를 호출한다.
+    # 멘션이 없으면 claude, claude_error 모두 None으로 두어 토스트도 뜨지 않는다.
+    if is_claude_mentioned(content):
+        if ANTHROPIC_API_KEY:
+            try:
+                reply_text = call_claude()
+                claude_msg = add_message("claude", reply_text)
+                notify_new_message("claude", reply_text)
+            except Exception as exc:  # noqa: BLE001
+                app.logger.exception("Claude call failed")
+                claude_error = str(exc)[:300]
+        else:
+            claude_error = "ANTHROPIC_API_KEY is not configured"
 
     return jsonify(
         {
