@@ -356,9 +356,14 @@ def notify_new_message(sender, content):
 # 인증
 # --------------------------------------------------------------------------
 def _extract_key():
-    key = request.headers.get("X-Room-Key")
+    key = request.headers.get("X-Room-Key") or request.headers.get("X-API-Key")
     if key:
         return key.strip()
+    auth = (request.headers.get("Authorization") or "").strip()
+    if auth:
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        return auth
     key = request.args.get("key")
     if key:
         return key.strip()
