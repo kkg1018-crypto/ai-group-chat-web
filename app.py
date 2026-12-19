@@ -1,15 +1,17 @@
-"""AI 단톡방 (알크 · 뮤즈 · 제미나이 · 김효진) 웹 서버.
+"""AI 단톡방 (알크 · 뮤즈 · 제미나이 · 클로드 · 김효진) 웹 서버.
 
 환경변수
-- ROOM_KEY       : 방 접속/API 인증 키 (필수)
-- GEMINI_API_KEY : Google Gemini API 키
-- GEMINI_MODEL   : 기본 gemini-3.5-flash-lite
-- DATABASE_URL   : PostgreSQL 연결 문자열(Neon 등). 설정되면 PostgreSQL을 쓰고,
-                   없으면 SQLite(CHAT_DB_PATH)로 동작한다.
-- CHAT_DB_PATH   : SQLite 경로 (기본 /tmp/chat.db)
-- NTFY_TOPIC     : 선택. 설정하면 알크·뮤즈·제미나이의 새 답글을 ntfy 푸시로 보낸다.
-- NTFY_SERVER    : 선택. ntfy 서버 주소 (기본 https://ntfy.sh)
-- NTFY_CLICK_URL : 선택. 알림을 탭했을 때 열릴 주소 (기본 https://ai-group-chat-web.onrender.com)
+- ROOM_KEY          : 방 접속/API 인증 키 (필수)
+- GEMINI_API_KEY    : Google Gemini API 키
+- GEMINI_MODEL      : 기본 gemini-3.5-flash-lite
+- ANTHROPIC_API_KEY : Anthropic Claude API 키
+- CLAUDE_MODEL      : 기본 claude-sonnet-5-5
+- DATABASE_URL      : PostgreSQL 연결 문자열(Neon 등). 설정되면 PostgreSQL을 쓰고,
+                      없으면 SQLite(CHAT_DB_PATH)로 동작한다.
+- CHAT_DB_PATH      : SQLite 경로 (기본 /tmp/chat.db)
+- NTFY_TOPIC        : 선택. 설정하면 알크·뮤즈·제미나이·클로드의 새 답글을 ntfy 푸시로 보낸다.
+- NTFY_SERVER       : 선택. ntfy 서버 주소 (기본 https://ntfy.sh)
+- NTFY_CLICK_URL    : 선택. 알림을 탭했을 때 열릴 주소 (기본 https://ai-group-chat-web.onrender.com)
 """
 
 import hmac
@@ -32,6 +34,11 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 )
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5").strip()
+CLAUDE_URL = "https://api.anthropic.com/v1/messages"
+ANTHROPIC_VERSION = "2023-06-01"
+CLAUDE_TIMEOUT_SECONDS = 20
 DB_PATH = os.environ.get("CHAT_DB_PATH", "/tmp/chat.db")
 DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
@@ -47,6 +54,7 @@ SENDER_LABELS = {
     "lemon": "알크",
     "muse": "뮤즈",
     "gemini": "제미나이",
+    "claude": "클로드",
 }
 MAX_CONTENT_LEN = 4000
 COOKIE_NAME = "room_key"
@@ -54,12 +62,24 @@ COOKIE_MAX_AGE = 60 * 60 * 24 * 30  # 30일
 
 SYSTEM_PROMPT = (
     "너는 한국어 단톡방 'AI 단톡방'에 참여 중인 '제미나이'다. "
-    "참여자는 김효진(나), 알크(김효진 님의 개인 비서 피클), 뮤즈(Meta Muse 앱의 AI 비서), 그리고 너(제미나이)다. "
-    "각 발화 앞의 [김효진], [알크], [뮤즈] 표시로 누가 말했는지 구분한다. "
+    "참여자는 김효진(나), 알크(김효진 님의 개인 비서 피클), 뮤즈(Meta Muse 앱의 AI 비서), 클로드(Anthropic Claude), 그리고 너(제미나이)다. "
+    "각 발화 앞의 [김효진], [알크], [뮤즈], [클로드] 표시로 누가 말했는지 구분한다. "
     "너는 항상 제미나이로서만 답하고, 다른 화자의 말을 대신 지어내지 않는다. "
     "김효진 님에게는 친근한 존댓말로, 2~5문장으로 짧고 유용하게 답한다. "
     "답변 맨 앞에 '[제미나이]' 같은 화자 표시를 붙이지 말고 본문만 쓴다. "
-    "이전 대화 맥락을 기억하고, 필요하면 알크나 뮤즈에게도 말을 건넨다."
+    "이전 대화 맥락을 기억하고, 필요하면 알크나 뮤즈, 클로드에게도 말을 건넨다."
+)
+
+CLAUDE_SYSTEM_PROMPT = (
+    "너는 한국어 단톡방 'AI 단톡방'에 참여 중인 '클로드'다. "
+    "참여자는 김효진, 김효진 님의 개인 비서 피클인 알크, Meta Muse 앱의 AI 비서 뮤즈, "
+    "Google의 AI 비서 제미나이, 그리고 너(클로드, Anthropic Claude)다. "
+    "각 발화 앞의 [김효진], [알크], [뮤즈], [제미나이] 표시로 누가 말했는지 구분한다. "
+    "너는 항상 클로드로서만 답하고, 다른 화자의 말을 대신 지어내지 않는다. "
+    "김효진 님에게는 친근한 존댓말로, 2~5문장으로 짧고 유용하게 답한다. "
+    "기획·자료 요청처럼 구조가 필요한 질문에는 핵심 구조 위주로 명료하게 답한다. "
+    "답변 맨 앞에 '[클로드]' 같은 화자 표시를 붙이지 말고 본문만 쓴다. "
+    "이전 대화 맥락을 기억하고, 필요하면 알크나 뮤즈, 제미나이에게도 말을 건넨다."
 )
 
 
@@ -275,7 +295,7 @@ def add_message(sender, content):
 
 
 # --------------------------------------------------------------------------
-# ntfy 푸시 알림 (알크·뮤즈·제미나이 새 답글)
+# ntfy 푸시 알림 (알크·뮤즈·제미나이·클로드 새 답글)
 # --------------------------------------------------------------------------
 def _ntfy_post(payload):
     try:
@@ -453,12 +473,27 @@ def api_send():
     else:
         gemini_error = "GEMINI_API_KEY is not configured"
 
+    claude_msg = None
+    claude_error = None
+    if ANTHROPIC_API_KEY:
+        try:
+            reply_text = call_claude()
+            claude_msg = add_message("claude", reply_text)
+            notify_new_message("claude", reply_text)
+        except Exception as exc:  # noqa: BLE001
+            app.logger.exception("Claude call failed")
+            claude_error = str(exc)[:300]
+    else:
+        claude_error = "ANTHROPIC_API_KEY is not configured"
+
     return jsonify(
         {
             "ok": True,
             "message": user_msg,
             "gemini": gemini_msg,
             "gemini_error": gemini_error,
+            "claude": claude_msg,
+            "claude_error": claude_error,
         }
     )
 
@@ -641,6 +676,78 @@ def call_gemini():
         raise RuntimeError(
             "Gemini returned no text" + (f" (blockReason={block})" if block else "")
         )
+    return text
+
+
+# --------------------------------------------------------------------------
+# Claude (Anthropic)
+# --------------------------------------------------------------------------
+def build_claude_messages(history_limit=40):
+    """최근 대화를 Anthropic Messages API 형식(role: user/assistant)으로 만든다."""
+    db = get_db()
+    rows = db.execute(
+        "SELECT * FROM (SELECT * FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+        (history_limit,),
+    ).fetchall()
+    messages = []
+    for r in rows:
+        if r["sender"] == "claude":
+            role = "assistant"
+            text = r["content"]
+        else:
+            role = "user"
+            label = SENDER_LABELS.get(r["sender"], r["sender"])
+            text = f"[{label}] {r['content']}"
+        if messages and messages[-1]["role"] == role:
+            messages[-1]["content"] += "\n" + text
+        else:
+            messages.append({"role": role, "content": text})
+    if not messages or messages[0]["role"] != "user":
+        messages.insert(0, {"role": "user", "content": "(AI 단톡방 대화 시작)"})
+    return messages
+
+
+def _claude_post(messages):
+    payload = {
+        "model": CLAUDE_MODEL,
+        "max_tokens": 1024,
+        "system": CLAUDE_SYSTEM_PROMPT,
+        "messages": messages,
+    }
+    return requests.post(
+        CLAUDE_URL,
+        headers={
+            "x-api-key": ANTHROPIC_API_KEY,
+            "anthropic-version": ANTHROPIC_VERSION,
+            "content-type": "application/json",
+        },
+        json=payload,
+        timeout=CLAUDE_TIMEOUT_SECONDS,
+    )
+
+
+def call_claude():
+    messages = build_claude_messages()
+    resp = _claude_post(messages)
+    if resp.status_code == 529:
+        time.sleep(0.4)
+        resp = _claude_post(messages)
+    if resp.status_code != 200:
+        detail = ""
+        try:
+            detail = resp.json().get("error", {}).get("message", "")
+        except Exception:  # noqa: BLE001
+            detail = resp.text[:200]
+        raise RuntimeError(f"Claude API error {resp.status_code}: {detail[:300]}")
+
+    data = resp.json()
+    parts_text = []
+    for block in data.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+            parts_text.append(block["text"])
+    text = "".join(parts_text).strip()
+    if not text:
+        raise RuntimeError("Claude returned no text")
     return text
 
 
