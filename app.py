@@ -7,11 +7,14 @@
 - DATABASE_URL   : PostgreSQL 연결 문자열(Neon 등). 설정되면 PostgreSQL을 쓰고,
                    없으면 SQLite(CHAT_DB_PATH)로 동작한다.
 - CHAT_DB_PATH   : SQLite 경로 (기본 /tmp/chat.db)
+- NTFY_TOPIC     : 선택. 설정하면 레몬·뮤즈·제미나이의 새 답글을 ntfy 푸시로 보낸다.
+- NTFY_SERVER    : 선택. ntfy 서버 주소 (기본 https://ntfy.sh)
 """
 
 import hmac
 import os
 import sqlite3
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -30,6 +33,11 @@ GEMINI_URL = (
 )
 DB_PATH = os.environ.get("CHAT_DB_PATH", "/tmp/chat.db")
 DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
+NTFY_SERVER = (os.environ.get("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")) or "https://ntfy.sh"
+NTFY_CLICK_URL = "https://ai-group-chat-web.onrender.com"
+NTFY_MAX_MESSAGE_LEN = 200
+NTFY_TIMEOUT_SECONDS = 3
 
 KST = timezone(timedelta(hours=9))
 VALID_AGENTS = ("muse", "lemon")
@@ -266,6 +274,46 @@ def add_message(sender, content):
 
 
 # --------------------------------------------------------------------------
+# ntfy 푸시 알림 (레몬·뮤즈·제미나이 새 답글)
+# --------------------------------------------------------------------------
+def _ntfy_post(payload):
+    try:
+        resp = requests.post(
+            NTFY_SERVER,
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=NTFY_TIMEOUT_SECONDS,
+        )
+        if resp.status_code >= 300:
+            app.logger.warning(
+                "ntfy notification failed: HTTP %s %s", resp.status_code, resp.text[:200]
+            )
+    except Exception:  # noqa: BLE001
+        app.logger.exception("ntfy notification failed")
+
+
+def notify_new_message(sender, content):
+    """새 답글 알림을 ntfy로 보낸다.
+
+    알림 전송 실패·지연이 채팅 API 응답을 막지 않도록 데몬 스레드에서 짧은
+    타임아웃으로 보낸다. NTFY_TOPIC이 비어 있으면 아무것도 하지 않는다.
+    """
+    if not NTFY_TOPIC:
+        return
+    sender_label = SENDER_LABELS.get(sender, sender)
+    message = " ".join(str(content or "").split())
+    if len(message) > NTFY_MAX_MESSAGE_LEN:
+        message = message[:NTFY_MAX_MESSAGE_LEN].rstrip() + "…"
+    payload = {
+        "topic": NTFY_TOPIC,
+        "title": f"{sender_label} · AI 단톡방",
+        "message": message,
+        "click": NTFY_CLICK_URL,
+    }
+    threading.Thread(target=_ntfy_post, args=(payload,), daemon=True).start()
+
+
+# --------------------------------------------------------------------------
 # 인증
 # --------------------------------------------------------------------------
 def _extract_key():
@@ -397,6 +445,7 @@ def api_send():
         try:
             reply_text = call_gemini()
             gemini_msg = add_message("gemini", reply_text)
+            notify_new_message("gemini", reply_text)
         except Exception as exc:  # noqa: BLE001
             app.logger.exception("Gemini call failed")
             gemini_error = str(exc)[:300]
@@ -462,6 +511,7 @@ def api_reply():
     if len(content) > MAX_CONTENT_LEN:
         return jsonify({"ok": False, "error": "content is too long"}), 400
     msg = add_message(agent, content)
+    notify_new_message(agent, content)
     return jsonify({"ok": True, "message": msg})
 
 
