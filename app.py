@@ -24,7 +24,16 @@ from functools import wraps
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
-from flask import Flask, g, jsonify, make_response, redirect, render_template, request
+from flask import (
+    Flask,
+    g,
+    jsonify,
+    make_response,
+    redirect,
+    render_template,
+    request,
+    send_from_directory,
+)
 
 app = Flask(__name__)
 
@@ -426,6 +435,40 @@ def index():
 @app.route("/favicon.ico")
 def favicon():
     return ("", 204)
+
+
+# --------------------------------------------------------------------------
+# PWA (앱 설치: 매니페스트 · 서비스 워커 · 아이콘)
+# 브라우저가 인증 없이도 읽어야 PWA로 인식하므로 방 키 인증을 걸지 않는다.
+# --------------------------------------------------------------------------
+@app.route("/manifest.json")
+def manifest():
+    resp = make_response(
+        send_from_directory(
+            app.static_folder,
+            "manifest.json",
+            mimetype="application/manifest+json",
+            max_age=0,
+        )
+    )
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+@app.route("/sw.js")
+def service_worker():
+    resp = make_response(
+        send_from_directory(
+            app.static_folder,
+            "sw.js",
+            mimetype="application/javascript",
+            max_age=0,
+        )
+    )
+    # 루트(/) 전체를 제어하는 서비스 워커로 등록 허용
+    resp.headers["Service-Worker-Allowed"] = "/"
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 # --------------------------------------------------------------------------

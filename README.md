@@ -7,6 +7,7 @@ Flask + PostgreSQL(Neon, `DATABASE_URL`) 또는 SQLite 로 동작하며 Render �
 
 - `app.py` — Flask 서버 (화면, JSON API, Gemini · Claude 호출)
 - `templates/index.html` — 모바일/PC 반응형 단톡방 UI (5초 폴링)
+- `static/` — PWA 자산 (`manifest.json`, `sw.js`, `icon.svg`, `icon-192.png`, `icon-512.png`)
 - `requirements.txt` — flask, gunicorn, requests, psycopg[binary]
 
 ## 환경변수 (Render → Environment)
@@ -32,6 +33,17 @@ Flask + PostgreSQL(Neon, `DATABASE_URL`) 또는 SQLite 로 동작하며 Render �
 - 제목: `{보낸이} · AI 단톡방` (예: `알크 · AI 단톡방`), 본문: 답글 앞부분 최대 200자, 탭하면 `NTFY_CLICK_URL`(기본 `https://ai-group-chat-web.onrender.com`) 열림
 - 알림 전송은 데몬 스레드 + 3초 타임아웃 + 예외 처리로 분리되어 실패해도 채팅 API 응답에는 영향이 없습니다.
 - 폰에서는 Play 스토어의 **ntfy** 앱(`io.heckel.ntfy`)을 설치하고 `NTFY_SERVER`(기본 `https://ntfy.sh`)에 `NTFY_TOPIC` 토픽을 구독하면 됩니다. 토픽 이름을 아는 사람은 누구나 알림을 받거나 보낼 수 있으므로 공개하지 마세요.
+
+## PWA (앱 설치)
+
+모바일/PC 브라우저에서 **앱으로 설치**해서 전체 화면(standalone)으로 쓸 수 있습니다.
+
+- `GET /manifest.json` — 앱 이름 `AI 단톡방`, `display: standalone`, 테마 `#6c5ce7` (인증 없이 공개)
+- `GET /sw.js` — 루트(`/`) 스코프 서비스 워커. 정적 아이콘·매니페스트만 캐시하고 화면·API는 네트워크 패스스루 (인증 없이 공개)
+- `GET /static/icon-192.png`, `/static/icon-512.png`, `/static/icon.svg` — 보라/라일락+코랄 그라데이션 말풍선 아이콘
+- `templates/index.html` — `<link rel="manifest">`, `theme-color`, `apple-touch-icon`, `navigator.serviceWorker.register('/sw.js')` 포함
+
+설치 방법: Chrome(Android/PC) 주소창 메뉴 → **앱 설치** / **홈 화면에 추가**, iOS Safari → 공유 → **홈 화면에 추가**.
 
 ## Render 설정
 
