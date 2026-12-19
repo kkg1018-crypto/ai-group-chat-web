@@ -47,7 +47,7 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5").strip()
 CLAUDE_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
-CLAUDE_TIMEOUT_SECONDS = 20
+CLAUDE_TIMEOUT_SECONDS = 30
 DB_PATH = os.environ.get("CHAT_DB_PATH", "/tmp/chat.db")
 DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
@@ -765,7 +765,7 @@ def build_claude_messages(history_limit=40):
 def _claude_post(messages):
     payload = {
         "model": CLAUDE_MODEL,
-        "max_tokens": 1024,
+        "max_tokens": 2048,
         "system": CLAUDE_SYSTEM_PROMPT,
         "messages": messages,
     }
